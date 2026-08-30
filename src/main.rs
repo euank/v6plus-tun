@@ -17,7 +17,6 @@ struct Calculate {
 
 #[derive(Debug)]
 struct MapEData {
-    addr: std::net::Ipv6Addr,
     ipv4_addr: std::net::Ipv4Addr,
     br_addr: std::net::Ipv6Addr,
     edge_addr: std::net::Ipv6Addr,
@@ -102,7 +101,6 @@ impl Calculate {
         };
 
         let data = MapEData {
-            addr: self.addr,
             ipv4_addr,
             // Also called "CE"
             edge_addr: ce,
@@ -134,7 +132,7 @@ struct SetupLinux {
     #[arg(
         long = "tun",
         default_value = "ip4tun0",
-        help = "Tunnel interface to create, such as 'iptun0'"
+        help = "Tunnel interface to create, such as 'ip4tun0'"
     )]
     tun_dev: String,
     #[arg(
@@ -145,7 +143,6 @@ struct SetupLinux {
     add_ipv4_wan: bool,
     #[arg(
         long = "no-snat-ipv4-ports",
-        default_value = "",
         help = "IPv4 ports to not SNAT to, for example ports used for port-forwarding or such"
     )]
     no_snat_ports: Vec<u16>,
@@ -162,35 +159,7 @@ impl SetupLinux {
             data.ipv4_addr,
         );
 
-        let mut port_ranges = data.port_ranges.clone();
-
-        // take into account extra no-snat ports
-        for &port in self.no_snat_ports.iter() {
-            // Find the port_range
-            let next = (port_ranges)
-                .iter()
-                .flat_map(|&(start, end)| {
-                    if port == start {
-                        vec![(start + 1, end)]
-                    } else if port == end {
-                        vec![(start, end - 1)]
-                    } else if port > start && port < end {
-                        vec![(start, port - 1), (port + 1, end)]
-                    } else {
-                        vec![(start, end)]
-                    }
-                })
-                .filter(|el| -> bool {
-                    // If we excluded an entire port range, or two consecutive ports, we can hit this,
-                    // trim out any zero-sized ranges
-                    el.0 <= el.1
-                })
-                .collect::<Vec<_>>();
-            if next == port_ranges {
-                bail!("specified 'no_snat_port' {port} was not in any port range")
-            }
-            port_ranges = next;
-        }
+        let port_ranges = exclude_ports(data.port_ranges.clone(), &self.no_snat_ports)?;
 
         let ip6addrs: Vec<IpAddrIface> = serde_json::from_str(&run_fun!(ip -j -6 addr)?)?;
 
@@ -241,13 +210,14 @@ impl SetupLinux {
         run_cmd!(ip link set dev $tun_dev up)?;
 
         // all ipv4 goes over the tunnel
-        run_cmd!(ip route del default)?;
-        run_cmd!(ip route add default dev $tun_dev)?;
+        run_cmd!(ip route replace default dev $tun_dev)?;
 
         // and now nat rules
-        // Ignore errors in case it doesn't exist
-        _ = run_cmd!(iptables -t nat -F ipv4-tun-hmark);
-        run_cmd!(iptables -t nat -N ipv4-tun-hmark)?;
+        if run_cmd!(iptables -t nat -L ipv4-tun-hmark).is_ok() {
+            run_cmd!(iptables -t nat -F ipv4-tun-hmark)?;
+        } else {
+            run_cmd!(iptables -t nat -N ipv4-tun-hmark)?;
+        }
         let num_ranges = port_ranges.len();
 
         // randomly snat to one of the port ranges externally based on our internally chosen sport.
@@ -265,7 +235,9 @@ impl SetupLinux {
             // rule doesn't exist presumably, add it
             run_cmd!(iptables -t nat -A POSTROUTING -j ipv4-tun-hmark)?;
         }
-        run_cmd!(iptables -t mangle -o $tun_dev --insert FORWARD 1 -p tcp --tcp-flags SYN,RST SYN -m tcpmss --mss 1400:65495 -j TCPMSS --clamp-mss-to-pmtu)?;
+        if run_cmd!(iptables -t mangle -C FORWARD -p tcp -o $tun_dev --tcp-flags SYN,RST SYN -m tcpmss --mss 1400:65495 -j TCPMSS --clamp-mss-to-pmtu).is_err() {
+            run_cmd!(iptables -t mangle -I FORWARD 1 -p tcp -o $tun_dev --tcp-flags SYN,RST SYN -m tcpmss --mss 1400:65495 -j TCPMSS --clamp-mss-to-pmtu)?;
+        }
 
         let wan4addr: IpAddrIface =
             serde_json::from_str::<Vec<IpAddrIface>>(&run_fun!(ip -j addr)?)?
@@ -284,6 +256,34 @@ impl SetupLinux {
 
         Ok(())
     }
+}
+
+fn exclude_ports(
+    mut port_ranges: Vec<(u16, u16)>,
+    excluded_ports: &[u16],
+) -> anyhow::Result<Vec<(u16, u16)>> {
+    for &port in excluded_ports {
+        let next = port_ranges
+            .iter()
+            .flat_map(|&(start, end)| {
+                if port == start {
+                    vec![(start + 1, end)]
+                } else if port == end {
+                    vec![(start, end - 1)]
+                } else if port > start && port < end {
+                    vec![(start, port - 1), (port + 1, end)]
+                } else {
+                    vec![(start, end)]
+                }
+            })
+            .filter(|range| range.0 <= range.1)
+            .collect::<Vec<_>>();
+        if next == port_ranges {
+            bail!("specified 'no_snat_port' {port} was not in any port range")
+        }
+        port_ranges = next;
+    }
+    Ok(port_ranges)
 }
 
 #[derive(Subcommand)]
@@ -326,4 +326,79 @@ struct IpAddrTunnel {
     link: String,
     local: Option<std::net::IpAddr>,
     remote: Option<std::net::IpAddr>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calculates_known_map_e_values() {
+        let data = Calculate {
+            addr: "240b:10:1234:5600::".parse().unwrap(),
+        }
+        .calculate()
+        .unwrap();
+
+        assert_eq!(
+            data.ipv4_addr,
+            "106.72.18.52".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+        assert_eq!(
+            data.edge_addr,
+            "240b:10:1234:5600:6a:4812:3400:5600"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+        );
+        assert_eq!(
+            data.br_addr,
+            "2404:9200:225:100::64"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+        );
+        assert_eq!(data.psid, 0x56);
+        assert_eq!(data.port_ranges.first(), Some(&(5472, 5487)));
+        assert_eq!(data.port_ranges.last(), Some(&(62816, 62831)));
+    }
+
+    #[test]
+    fn rejects_unknown_map_e_prefixes() {
+        let error = Calculate {
+            addr: "2001:db8::".parse().unwrap(),
+        }
+        .calculate()
+        .unwrap_err();
+
+        assert!(error.to_string().contains("unknown prefix"));
+    }
+
+    #[test]
+    fn excludes_ports_at_range_boundaries_and_in_the_middle() {
+        assert_eq!(
+            exclude_ports(vec![(100, 105)], &[100, 102, 105]).unwrap(),
+            vec![(101, 101), (103, 104)]
+        );
+    }
+
+    #[test]
+    fn rejects_ports_outside_the_assigned_ranges() {
+        assert!(exclude_ports(vec![(100, 105)], &[99]).is_err());
+    }
+
+    #[test]
+    fn setup_cli_defaults_to_no_excluded_ports() {
+        let cli = Cli::try_parse_from([
+            "v6plus-tun",
+            "setup-linux",
+            "--wan",
+            "eth0",
+            "240b:10:1234:5600::",
+        ])
+        .unwrap();
+
+        let Subcommands::SetupLinux(setup) = cli.sub else {
+            panic!("expected setup-linux subcommand");
+        };
+        assert!(setup.no_snat_ports.is_empty());
+    }
 }
